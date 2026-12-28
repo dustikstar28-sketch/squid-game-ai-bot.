@@ -7,6 +7,7 @@ import logging
 
 import requests
 import psycopg
+import PIL
 
 from ddgs import DDGS
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -39,27 +40,112 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # =========================
-# ПЕРСОНАЖИ
+# ПЕРСОНАЖИ И ПОИСКОВЫЕ ЗАПРОСЫ
 # =========================
 
-CHARACTERS = [
-    ("Сон Ги-хун", "Seong Gi-hun Squid Game Lee Jung-jae"),
-    ("Чо Сан-у", "Cho Sang-woo Squid Game Park Hae-soo"),
-    ("Кан Сэ-бёк", "Kang Sae-byeok Squid Game Jung Ho-yeon"),
-    ("Абдул Али", "Ali Abdul Squid Game Anupam Tripathi"),
-    ("Док-су", "Jang Deok-su Squid Game Heo Sung-tae"),
-    ("Хан Ми-нё", "Han Mi-nyeo Squid Game Kim Joo-ryoung"),
-    ("Хван Джун-хо", "Hwang Jun-ho Squid Game Wi Ha-joon"),
-    ("Фронтмен", "Front Man Squid Game Lee Byung-hun"),
-    ("Чон-бэ", "Jung-bae Squid Game Lee Seo-hwan"),
-    ("Ён-сик", "Young-sik Squid Game Yang Dong-geun"),
-    ("Танос", "Thanos Squid Game Choi Seung-hyun"),
-]
+CHARACTERS = {
+    "Сон Ги-хун": {
+        "actor": "Lee Jung-jae",
+        "queries": [
+            '"Squid Game" "Lee Jung-jae" Gi-hun still',
+            '"Squid Game" "Seong Gi-hun" scene',
+        ],
+        "aliases": ["gi-hun", "lee jung-jae", "lee jung jae"],
+    },
 
-CHARACTER_QUERIES = dict(CHARACTERS)
+    "Чо Сан-у": {
+        "actor": "Park Hae-soo",
+        "queries": [
+            '"Squid Game" "Park Hae-soo" Sang-woo still',
+            '"Squid Game" "Cho Sang-woo" scene',
+        ],
+        "aliases": ["sang-woo", "park hae-soo", "park haesoo"],
+    },
+
+    "Кан Сэ-бёк": {
+        "actor": "Jung Ho-yeon",
+        "queries": [
+            '"Squid Game" "Jung Ho-yeon" Sae-byeok still',
+            '"Squid Game" "Kang Sae-byeok" scene',
+        ],
+        "aliases": ["sae-byeok", "jung ho-yeon", "junghoyeon"],
+    },
+
+    "Абдул Али": {
+        "actor": "Anupam Tripathi",
+        "queries": [
+            '"Squid Game" "Anupam Tripathi" Ali still',
+            '"Squid Game" "Ali Abdul" scene',
+        ],
+        "aliases": ["ali abdul", "anupam tripathi"],
+    },
+
+    "Док-су": {
+        "actor": "Heo Sung-tae",
+        "queries": [
+            '"Squid Game" "Heo Sung-tae" Deok-su still',
+            '"Squid Game" "Jang Deok-su" scene',
+        ],
+        "aliases": ["deok-su", "jang deok-su", "heo sung-tae"],
+    },
+
+    "Хан Ми-нё": {
+        "actor": "Kim Joo-ryoung",
+        "queries": [
+            '"Squid Game" "Kim Joo-ryoung" Mi-nyeo still',
+            '"Squid Game" "Han Mi-nyeo" scene',
+        ],
+        "aliases": ["mi-nyeo", "kim joo-ryoung", "kim jooryoung"],
+    },
+
+    "Хван Джун-хо": {
+        "actor": "Wi Ha-joon",
+        "queries": [
+            '"Squid Game" "Wi Ha-joon" Jun-ho still',
+            '"Squid Game" "Hwang Jun-ho" scene',
+        ],
+        "aliases": ["jun-ho", "wi ha-joon", "wi hajoon"],
+    },
+
+    "Фронтмен": {
+        "actor": "Lee Byung-hun",
+        "queries": [
+            '"Squid Game" "Lee Byung-hun" Front Man still',
+            '"Squid Game" Front Man scene',
+        ],
+        "aliases": ["front man", "lee byung-hun"],
+    },
+
+    "Чон-бэ": {
+        "actor": "Lee Seo-hwan",
+        "queries": [
+            '"Squid Game" "Lee Seo-hwan" Jung-bae still',
+            '"Squid Game" "Jung-bae" scene',
+        ],
+        "aliases": ["jung-bae", "jung bae", "lee seo-hwan"],
+    },
+
+    "Ён-сик": {
+        "actor": "Yang Dong-geun",
+        "queries": [
+            '"Squid Game" "Yang Dong-geun" Young-sik still',
+            '"Squid Game" "Yong-sik" scene',
+        ],
+        "aliases": ["young-sik", "yong-sik", "yang dong-geun"],
+    },
+
+    "Танос": {
+        "actor": "Choi Seung-hyun",
+        "queries": [
+            '"Squid Game" "Choi Seung-hyun" Thanos still',
+            '"Squid Game" Thanos scene',
+        ],
+        "aliases": ["thanos", "choi seung-hyun", "choi seunghyun"],
+    },
+}
 
 # =========================
-# ЗАКРЕПЛЁННЫЕ ПЕРСОНАЖИ
+# ЗАКРЕПЛЁННЫЕ УЧАСТНИКИ
 # =========================
 
 FIXED_CHARACTERS = {
@@ -78,7 +164,7 @@ def get_member(chat_id, user_id):
 
     with psycopg.connect(
         DATABASE_URL,
-        connect_timeout=15
+        connect_timeout=20
     ) as conn:
 
         with conn.cursor() as cur:
@@ -98,24 +184,21 @@ def get_member(chat_id, user_id):
             )
 
             existing = cur.fetchone()
-
-            fixed_character = FIXED_CHARACTERS.get(user_id)
+            fixed = FIXED_CHARACTERS.get(user_id)
 
             if existing:
                 number, old_character = existing
 
-                if fixed_character and old_character != fixed_character:
-
+                if fixed and old_character != fixed:
                     cur.execute(
                         """
                         UPDATE public.group_members
                         SET character = %s
                         WHERE chat_id = %s AND user_id = %s
                         """,
-                        (fixed_character, chat_id, user_id)
+                        (fixed, chat_id, user_id)
                     )
-
-                    return number, fixed_character
+                    return number, fixed
 
                 return number, old_character
 
@@ -130,10 +213,9 @@ def get_member(chat_id, user_id):
 
             number = cur.fetchone()[0]
 
-            if fixed_character:
-                character = fixed_character
-            else:
-                character = random.choice(CHARACTERS)[0]
+            character = fixed or random.choice(
+                list(CHARACTERS.keys())
+            )
 
             cur.execute(
                 """
@@ -148,83 +230,143 @@ def get_member(chat_id, user_id):
 
 
 # =========================
-# ПОИСК ИЗОБРАЖЕНИЙ
+# ПРОВЕРКА РЕЗУЛЬТАТА ПОИСКА
+# =========================
+
+def relevant_result(result, character):
+
+    info = CHARACTERS[character]
+
+    title = str(result.get("title", "")).lower()
+    page_url = str(result.get("url", "")).lower()
+
+    metadata = title + " " + page_url
+
+    # Проверяем упоминание сериала
+    show_found = (
+        "squid game" in metadata
+        or "squid-game" in metadata
+        or "오징어 게임" in metadata
+    )
+
+    if not show_found:
+        return False
+
+    # Проверяем упоминание персонажа или актёра
+    character_found = any(
+        alias.lower() in metadata
+        for alias in info["aliases"]
+    )
+
+    return character_found
+
+
+# =========================
+# ПОИСК КАРТИНКИ
 # =========================
 
 def find_image(character):
 
-    query = CHARACTER_QUERIES.get(character)
+    if character not in CHARACTERS:
+        raise RuntimeError("Неизвестный персонаж")
 
-    if not query:
-        raise RuntimeError("Персонаж не найден")
+    info = CHARACTERS[character]
 
-    search_query = query + " Squid Game TV series photo"
-
-    results = DDGS().images(
-        search_query,
-        region="wt-wt",
-        safesearch="on",
-        max_results=15,
-        backend="auto"
-    )
-
-    results = list(results)
-    random.shuffle(results)
-
-    for result in results:
-
-        image_url = result.get("image")
-
-        if not image_url:
-            continue
-
-        if not image_url.startswith(("https://", "http://")):
-            continue
+    for query in info["queries"]:
 
         try:
-            response = requests.get(
-                image_url,
-                timeout=15,
-                headers={
-                    "User-Agent": "Mozilla/5.0"
-                },
-                stream=True
+
+            results = DDGS(timeout=15).images(
+                query=query,
+                region="wt-wt",
+                safesearch="on",
+                max_results=30,
+                backend="bing",
+                size="Large",
+                type_image="photo",
             )
 
-            response.raise_for_status()
+            results = list(results)
+            random.shuffle(results)
 
-            content_type = response.headers.get(
-                "Content-Type", ""
-            )
+            for result in results:
 
-            if not content_type.startswith("image/"):
-                continue
+                if not relevant_result(result, character):
+                    continue
 
-            content = response.raw.read(
-                8 * 1024 * 1024 + 1
-            )
+                image_url = result.get("image")
 
-            if len(content) > 8 * 1024 * 1024:
-                continue
+                if not image_url:
+                    continue
 
-            image = Image.open(io.BytesIO(content))
-            image.verify()
+                if not image_url.startswith("https://"):
+                    continue
 
-            image = Image.open(io.BytesIO(content))
-            image.load()
+                try:
 
-            if image.width < 200 or image.height < 150:
-                continue
+                    response = requests.get(
+                        image_url,
+                        timeout=15,
+                        headers={
+                            "User-Agent": "Mozilla/5.0"
+                        },
+                        stream=True
+                    )
 
-            return image.convert("RGB")
+                    response.raise_for_status()
+
+                    content_type = response.headers.get(
+                        "Content-Type", ""
+                    )
+
+                    if not content_type.startswith("image/"):
+                        continue
+
+                    content = response.raw.read(
+                        8 * 1024 * 1024 + 1
+                    )
+
+                    if len(content) > 8 * 1024 * 1024:
+                        continue
+
+                    image = Image.open(
+                        io.BytesIO(content)
+                    )
+
+                    image.verify()
+
+                    image = Image.open(
+                        io.BytesIO(content)
+                    )
+
+                    image.load()
+
+                    if image.width < 300 or image.height < 200:
+                        continue
+
+                    logger.info(
+                        "Найден результат для %s: %s",
+                        character,
+                        result.get("title", "")
+                    )
+
+                    return image.convert("RGB")
+
+                except Exception as error:
+                    logger.warning(
+                        "Ошибка загрузки картинки: %s",
+                        error
+                    )
 
         except Exception as error:
             logger.warning(
-                "Ошибка загрузки картинки: %s",
+                "Ошибка Bing Images: %s",
                 error
             )
 
-    raise RuntimeError("Изображения не найдены")
+    raise RuntimeError(
+        "Не найдено изображение с подтверждением персонажа"
+    )
 
 
 # =========================
@@ -236,6 +378,11 @@ def get_font(size):
     paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        os.path.join(
+            os.path.dirname(PIL.__file__),
+            "fonts",
+            "DejaVuSans.ttf"
+        ),
     ]
 
     for path in paths:
@@ -247,7 +394,7 @@ def get_font(size):
 
 
 # =========================
-# ДОБАВЛЕНИЕ ТЕКСТА
+# ТЕКСТ НА ФОТО
 # =========================
 
 def add_text(image, message_text):
@@ -267,7 +414,6 @@ def add_text(image, message_text):
     draw = ImageDraw.Draw(overlay)
 
     text = message_text[:350]
-
     font = get_font(42)
 
     max_width = 980
@@ -276,7 +422,9 @@ def add_text(image, message_text):
 
     for word in text.split():
 
-        test_line = (current_line + " " + word).strip()
+        test_line = (
+            current_line + " " + word
+        ).strip()
 
         width = draw.textbbox(
             (0, 0),
@@ -364,15 +512,15 @@ def prepare_photo(chat_id, user_id, message_text):
 # ОБРАБОТКА СООБЩЕНИЙ
 # =========================
 
-async def handle_message(update, context):
+async def handle_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
     message = update.effective_message
     user = update.effective_user
 
-    if not message or not user:
-        return
-
-    if user.is_bot:
+    if not message or not user or user.is_bot:
         return
 
     if not message.text:
@@ -400,10 +548,9 @@ async def handle_message(update, context):
         )
 
         logger.info(
-            "Участник №%s | %s | ID %s",
+            "Участник №%s | %s",
             number,
-            character,
-            user_id
+            character
         )
 
     except Exception:
@@ -413,19 +560,19 @@ async def handle_message(update, context):
         )
 
         await message.reply_text(
-            "Не получилось найти изображение 😕 Попробуй позже."
+            "Не получилось найти подходящий кадр 😕 Попробуй позже."
         )
 
 
 # =========================
-# ЗАПУСК БОТА
+# ЗАПУСК
 # =========================
 
 def main():
 
     if not BASE_URL:
         raise RuntimeError(
-            "Не найдена переменная RENDER_EXTERNAL_URL"
+            "Не найдена RENDER_EXTERNAL_URL"
         )
 
     application = (
