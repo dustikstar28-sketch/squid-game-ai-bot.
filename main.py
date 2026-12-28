@@ -2,12 +2,9 @@
 import os
 import io
 import re
-import json
-import base64
-import asyncio
-import logging
 import random
-import time
+import logging
+import asyncio
 import threading
 
 import requests
@@ -26,14 +23,11 @@ from telegram.ext import (
 
 
 # ============================================================
-# CONFIG
+# НАСТРОЙКИ
 # ============================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-GROQ_MODEL = "qwen/qwen3.8-27b"
 
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram").strip("/")
@@ -41,28 +35,13 @@ WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN")
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BASE_URL")
 
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
-MIN_CONFIDENCE = 0.75
-
-# Не больше двух проверок при первоначальном поиске.
-MAX_VISION_CHECKS = 2
-
-# Пауза между запросами Vision.
-VISION_INTERVAL = 25
-
-# Сколько подтверждённых кадров хранить на персонажа.
-MAX_CACHED_IMAGES = 8
-
-# Попытка найти новый кадр каждые 4 сообщения.
-REFRESH_EVERY = 4
+MAX_CACHED_IMAGES = 12
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
 
 if not DATABASE_URL:
     raise RuntimeError("Не задан DATABASE_URL")
-
-if not GROQ_API_KEY:
-    raise RuntimeError("Не задан GROQ_API_KEY")
 
 if not BASE_URL:
     raise RuntimeError("Не задан RENDER_EXTERNAL_URL или BASE_URL")
@@ -77,112 +56,105 @@ logger = logging.getLogger("squid-game-bot")
 
 
 # ============================================================
-# CHARACTERS
+# ПЕРСОНАЖИ И ПОИСКОВЫЕ ЗАПРОСЫ
 # ============================================================
 
 CHARACTERS = {
     "Чон-бэ": {
-        "aliases": "Jung-bae, Jung Bae, Lee Seo-hwan",
-        "queries": [
-            '"Jung-bae" "Squid Game" still',
-            '"Lee Seo-hwan" "Squid Game" scene',
-            '"Jung Bae" Squid Game screenshot',
+        "search": [
+            "Jung-bae Squid Game character",
+            "Lee Seo-hwan Squid Game Jung-bae",
+            "Jung Bae Squid Game scenes",
         ],
     },
 
     "Ён-сик": {
-        "aliases": "Yong-sik, Yong Sik, Yang Dong-geun, Player 007",
-        "queries": [
-            '"Yong-sik" "Squid Game" still',
-            '"Yang Dong-geun" "Squid Game" scene',
-            '"Player 007" "Squid Game" screenshot',
+        "search": [
+            "Yong-sik Squid Game character",
+            "Yang Dong-geun Squid Game Yong-sik",
+            "Player 007 Squid Game",
         ],
     },
 
     "Сон Ги-хун": {
-        "aliases": "Seong Gi-hun, Gi-hun, Lee Jung-jae, Player 456",
-        "queries": [
-            '"Seong Gi-hun" "Squid Game" still',
-            '"Lee Jung-jae" "Squid Game" scene',
-            '"Player 456" Squid Game screenshot',
+        "search": [
+            "Seong Gi-hun Squid Game",
+            "Lee Jung-jae Squid Game Gi-hun",
+            "Player 456 Squid Game",
         ],
     },
 
     "Док-су": {
-        "aliases": "Jang Deok-su, Deok-su, Heo Sung-tae",
-        "queries": [
-            '"Jang Deok-su" "Squid Game" still',
-            '"Heo Sung-tae" "Squid Game" scene',
-            '"Deok-su" Squid Game screenshot',
+        "search": [
+            "Jang Deok-su Squid Game",
+            "Heo Sung-tae Squid Game Deok-su",
+            "Player 101 Squid Game",
         ],
     },
 
     "Танос": {
-        "aliases": "Thanos, Player 230, Choi Seung-hyun, T.O.P.",
-        "queries": [
-            '"Thanos" "Squid Game" still',
-            '"Choi Seung-hyun" "Squid Game" scene',
-            '"Player 230" Squid Game screenshot',
+        "search": [
+            "Thanos Squid Game season 2",
+            "Choi Seung-hyun Squid Game Thanos",
+            "Player 230 Squid Game",
         ],
     },
 
     "Чо Сан-у": {
-        "aliases": "Cho Sang-woo, Park Hae-soo, Player 218",
-        "queries": [
-            '"Cho Sang-woo" "Squid Game" still',
-            '"Park Hae-soo" "Squid Game" scene',
-            '"Player 218" Squid Game screenshot',
+        "search": [
+            "Cho Sang-woo Squid Game",
+            "Park Hae-soo Squid Game",
+            "Player 218 Squid Game",
         ],
     },
 
     "Кан Сэ-бёк": {
-        "aliases": "Kang Sae-byeok, Jung Ho-yeon, Player 067",
-        "queries": [
-            '"Kang Sae-byeok" "Squid Game" still',
-            '"Jung Ho-yeon" "Squid Game" scene',
-            '"Player 067" Squid Game screenshot',
+        "search": [
+            "Kang Sae-byeok Squid Game",
+            "Jung Ho-yeon Squid Game",
+            "Player 067 Squid Game",
         ],
     },
 
     "Али": {
-        "aliases": "Ali Abdul, Anupam Tripathi, Player 199",
-        "queries": [
-            '"Ali Abdul" "Squid Game" still',
-            '"Anupam Tripathi" "Squid Game" scene',
-            '"Player 199" Squid Game screenshot',
+        "search": [
+            "Ali Abdul Squid Game",
+            "Anupam Tripathi Squid Game",
+            "Player 199 Squid Game",
         ],
     },
 
     "Хан Ми-нё": {
-        "aliases": "Han Mi-nyeo, Kim Joo-ryoung, Player 212",
-        "queries": [
-            '"Han Mi-nyeo" "Squid Game" still',
-            '"Kim Joo-ryoung" "Squid Game" scene',
-            '"Player 212" Squid Game screenshot',
+        "search": [
+            "Han Mi-nyeo Squid Game",
+            "Kim Joo-ryoung Squid Game",
+            "Player 212 Squid Game",
         ],
     },
 
     "Хван Джун-хо": {
-        "aliases": "Hwang Jun-ho, Wi Ha-joon",
-        "queries": [
-            '"Hwang Jun-ho" "Squid Game" still',
-            '"Wi Ha-joon" "Squid Game" scene',
-            'Squid Game detective Jun-ho screenshot',
+        "search": [
+            "Hwang Jun-ho Squid Game",
+            "Wi Ha-joon Squid Game",
+            "Squid Game detective Jun-ho",
         ],
     },
 
     "Фронтмен": {
-        "aliases": "Front Man, Lee Byung-hun, masked leader",
-        "queries": [
-            '"Front Man" "Squid Game" still',
-            '"Lee Byung-hun" "Squid Game" scene',
-            'Squid Game Front Man black mask screenshot',
+        "search": [
+            "Front Man Squid Game",
+            "Lee Byung-hun Squid Game Front Man",
+            "Squid Game masked leader",
         ],
     },
 }
 
 CHARACTER_NAMES = list(CHARACTERS.keys())
 
+
+# ============================================================
+# ЗАКРЕПЛЁННЫЕ ПЕРСОНАЖИ
+# ============================================================
 
 FIXED_CHARACTERS = {
     6644634205: "Чон-бэ",
@@ -194,24 +166,18 @@ FIXED_CHARACTERS = {
 
 
 # ============================================================
-# CACHE
+# КЭШ ФОТОГРАФИЙ
 # ============================================================
 
-# Кэш существует, пока работает процесс Render.
 IMAGE_CACHE = {}
 IMAGE_CACHE_LOCK = threading.Lock()
 
-# Защита от одновременных запросов Vision.
-VISION_LOCK = threading.Lock()
-LAST_VISION_CALL = 0.0
-
-# Последний показанный кадр и счётчик сообщений.
 LAST_IMAGE = {}
 MESSAGE_COUNTER = {}
 
 
 # ============================================================
-# DATABASE
+# SUPABASE
 # ============================================================
 
 def get_member(chat_id, user_id):
@@ -221,6 +187,7 @@ def get_member(chat_id, user_id):
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
 
+            # Защита от одновременного назначения номеров.
             cur.execute(
                 "SELECT pg_advisory_xact_lock(%s)",
                 (chat_id,),
@@ -238,9 +205,11 @@ def get_member(chat_id, user_id):
             existing = cur.fetchone()
 
             if existing:
+
                 number, character = existing
 
                 if fixed_character and character != fixed_character:
+
                     character = fixed_character
 
                     cur.execute(
@@ -282,12 +251,15 @@ def get_member(chat_id, user_id):
 
 
 # ============================================================
-# DOWNLOAD IMAGE
+# ЗАГРУЗКА ФОТОГРАФИИ
 # ============================================================
 
 def download_image(url):
 
-    if not url or not url.startswith("https://"):
+    if not url:
+        return None
+
+    if not url.startswith(("https://", "http://")):
         return None
 
     headers = {
@@ -298,12 +270,12 @@ def download_image(url):
     }
 
     try:
+
         with requests.get(
             url,
             headers=headers,
             timeout=(5, 15),
             stream=True,
-            allow_redirects=True,
         ) as response:
 
             if response.status_code != 200:
@@ -328,6 +300,7 @@ def download_image(url):
             data = bytearray()
 
             for chunk in response.iter_content(65536):
+
                 if not chunk:
                     continue
 
@@ -346,361 +319,159 @@ def download_image(url):
                 io.BytesIO(data)
             ).convert("RGB")
 
-            if image.width < 300 or image.height < 200:
+            if image.width < 250 or image.height < 180:
                 return None
 
             return image
 
     except Exception as error:
-        logger.debug("Ошибка загрузки изображения: %s", error)
+
+        logger.debug(
+            "Не удалось скачать изображение: %s",
+            error,
+        )
+
         return None
 
 
 # ============================================================
-# GROQ VISION
+# ПОИСК ФОТОГРАФИЙ
 # ============================================================
 
-def verify_character(image, character):
+def search_images(character):
 
-    global LAST_VISION_CALL
+    queries = CHARACTERS[character]["search"]
 
-    info = CHARACTERS[character]
+    found_images = []
+    seen_urls = set()
 
-    image = image.copy()
-    image.thumbnail((768, 768))
+    for query in queries:
 
-    buffer = io.BytesIO()
-
-    image.save(
-        buffer,
-        format="JPEG",
-        quality=70,
-    )
-
-    encoded = base64.b64encode(
-        buffer.getvalue()
-    ).decode("utf-8")
-
-    prompt = f"""
-Check whether the visible person in this image is the
-Squid Game character: {character}.
-
-Actor and aliases: {info['aliases']}.
-
-Inspect the actual visual content.
-Do not accept a different character from the same show.
-Do not guess from the filename.
-If uncertain, reject.
-
-Return JSON only:
-{{"match": true, "confidence": 0.95}}
-"""
-
-    with VISION_LOCK:
-
-        for attempt in range(3):
-
-            # Не превышаем частоту собственных запросов.
-            elapsed = time.monotonic() - LAST_VISION_CALL
-
-            if elapsed < VISION_INTERVAL:
-                wait_time = VISION_INTERVAL - elapsed
-
-                logger.info(
-                    "Пауза перед Vision: %.1f сек.",
-                    wait_time,
-                )
-
-                time.sleep(wait_time)
-
-            LAST_VISION_CALL = time.monotonic()
-
-            try:
-                response = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {GROQ_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": GROQ_MODEL,
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": prompt,
-                                    },
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": (
-                                                "data:image/jpeg;base64,"
-                                                + encoded
-                                            )
-                                        },
-                                    },
-                                ],
-                            }
-                        ],
-                        "temperature": 0,
-                        "max_completion_tokens": 120,
-                        "response_format": {
-                            "type": "json_object"
-                        },
-                    },
-                    timeout=60,
-                )
-
-                if response.status_code == 429:
-
-                    if attempt == 2:
-                        logger.warning(
-                            "Groq rate limit: все повторы исчерпаны"
-                        )
-                        return None
-
-                    wait_time = 30
-
-                    match = re.search(
-                        r"try again in ([0-9.]+)s",
-                        response.text,
-                        re.IGNORECASE,
-                    )
-
-                    if match:
-                        wait_time = float(match.group(1)) + 2
-
-                    logger.warning(
-                        "Groq HTTP 429. Ждём %.1f секунд",
-                        wait_time,
-                    )
-
-                    time.sleep(wait_time)
-                    continue
-
-                if response.status_code != 200:
-                    logger.warning(
-                        "Groq HTTP %s: %s",
-                        response.status_code,
-                        response.text[:300],
-                    )
-                    return None
-
-                data = response.json()
-
-                content = data["choices"][0]["message"]["content"]
-                result = json.loads(content)
-
-                confidence = float(
-                    result.get("confidence", 0)
-                )
-
-                accepted = (
-                    result.get("match") is True
-                    and confidence >= MIN_CONFIDENCE
-                )
-
-                logger.info(
-                    "Vision %s: match=%s confidence=%.2f",
-                    character,
-                    accepted,
-                    confidence,
-                )
-
-                return accepted
-
-            except Exception:
-                logger.exception("Ошибка распознавания")
-                return None
-
-    return None
-
-
-# ============================================================
-# SAVE VERIFIED IMAGE
-# ============================================================
-
-def save_verified_image(character, image, url):
-
-    with IMAGE_CACHE_LOCK:
-
-        images = IMAGE_CACHE.setdefault(character, [])
-
-        if any(item["url"] == url for item in images):
-            return
-
-        if len(images) >= MAX_CACHED_IMAGES:
-            return
-
-        images.append({
-            "url": url,
-            "image": image.copy(),
-        })
-
-        logger.info(
-            "Кэш %s: %s подтверждённых кадров",
-            character,
-            len(images),
-        )
-
-
-# ============================================================
-# SEARCH FOR NEW IMAGE
-# ============================================================
-
-def search_new_image(character, max_checks):
-
-    info = CHARACTERS[character]
-
-    checked_urls = set()
-    checks = 0
-
-    for query in info["queries"]:
-
+        # Сначала Bing, затем DuckDuckGo.
         for backend in ("bing", "duckduckgo"):
 
-            if checks >= max_checks:
-                return False
-
             logger.info(
-                "Поиск %s через %s: %s",
+                "Ищем %s через %s: %s",
                 character,
                 backend,
                 query,
             )
 
             try:
-                results = DDGS(timeout=20).images(
+
+                results = DDGS(timeout=15).images(
                     query=query,
                     region="wt-wt",
-                    safesearch="on",
+                    safesearch="off",
                     max_results=25,
                     backend=backend,
                 )
 
                 for result in results:
 
-                    if checks >= max_checks:
-                        return False
-
                     url = result.get("image")
 
-                    if not url or url in checked_urls:
+                    if not url or url in seen_urls:
                         continue
 
-                    checked_urls.add(url)
+                    seen_urls.add(url)
 
-                    with IMAGE_CACHE_LOCK:
-                        already_saved = any(
-                            item["url"] == url
-                            for item in IMAGE_CACHE.get(character, [])
-                        )
+                    found_images.append(url)
 
-                    if already_saved:
-                        continue
+                    if len(found_images) >= 30:
+                        return found_images
 
-                    image = download_image(url)
+            except Exception as error:
 
-                    if image is None:
-                        continue
-
-                    checks += 1
-
-                    logger.info(
-                        "Проверка %s/%s для %s",
-                        checks,
-                        max_checks,
-                        character,
-                    )
-
-                    result_ok = verify_character(
-                        image,
-                        character,
-                    )
-
-                    # None означает ошибку API, а не неправильный кадр.
-                    if result_ok is None:
-                        logger.warning(
-                            "Проверка прервана из-за ошибки Vision"
-                        )
-                        return False
-
-                    if result_ok:
-                        save_verified_image(
-                            character,
-                            image,
-                            url,
-                        )
-
-                        logger.info(
-                            "Подтверждён кадр: %s",
-                            character,
-                        )
-
-                        return True
-
-                    logger.info(
-                        "Кадр не подходит: %s",
-                        character,
-                    )
-
-            except Exception:
-                logger.exception(
-                    "Ошибка поискового backend: %s",
+                logger.warning(
+                    "Поиск через %s не сработал: %s",
                     backend,
+                    error,
                 )
 
-    return False
+                continue
+
+    return found_images
 
 
 # ============================================================
-# GET IMAGE
+# ПОЛУЧЕНИЕ ФОТОГРАФИИ ПЕРСОНАЖА
 # ============================================================
 
-def find_image(character):
+def find_image(character, chat_id, user_id):
 
-    with IMAGE_CACHE_LOCK:
-        cached = IMAGE_CACHE.get(character, [])
+    cache_key = character
 
-    count_key = character
+    counter_key = (chat_id, user_id)
 
-    MESSAGE_COUNTER[count_key] = (
-        MESSAGE_COUNTER.get(count_key, 0) + 1
+    MESSAGE_COUNTER[counter_key] = (
+        MESSAGE_COUNTER.get(counter_key, 0) + 1
     )
 
-    message_count = MESSAGE_COUNTER[count_key]
-
-    # Если кадров ещё нет, пытаемся найти первые два.
-    if not cached:
-
-        search_new_image(
-            character,
-            MAX_VISION_CHECKS,
-        )
-
-    else:
-        # Иногда пополняем кэш одним новым кадром.
-        if (
-            len(cached) < MAX_CACHED_IMAGES
-            and message_count % REFRESH_EVERY == 0
-        ):
-            search_new_image(
-                character,
-                1,
-            )
+    count = MESSAGE_COUNTER[counter_key]
 
     with IMAGE_CACHE_LOCK:
-        cached = IMAGE_CACHE.get(character, [])
+        cached = IMAGE_CACHE.get(cache_key, [])
+
+    # Ищем новые фотографии, если кэш пустой
+    # или если пора его пополнить.
+    should_search = (
+        not cached
+        or (
+            len(cached) < MAX_CACHED_IMAGES
+            and count % 5 == 0
+        )
+    )
+
+    if should_search:
+
+        urls = search_images(character)
+
+        random.shuffle(urls)
+
+        for url in urls:
+
+            with IMAGE_CACHE_LOCK:
+
+                if any(
+                    item["url"] == url
+                    for item in IMAGE_CACHE.get(cache_key, [])
+                ):
+                    continue
+
+                if len(IMAGE_CACHE.get(cache_key, [])) >= MAX_CACHED_IMAGES:
+                    break
+
+            image = download_image(url)
+
+            if image is None:
+                continue
+
+            with IMAGE_CACHE_LOCK:
+
+                IMAGE_CACHE.setdefault(
+                    cache_key,
+                    [],
+                ).append({
+                    "url": url,
+                    "image": image,
+                })
+
+                logger.info(
+                    "Добавлена фотография для %s. Кэш: %s",
+                    character,
+                    len(IMAGE_CACHE[cache_key]),
+                )
+
+    with IMAGE_CACHE_LOCK:
+        cached = IMAGE_CACHE.get(cache_key, [])
 
     if not cached:
         raise RuntimeError(
-            f"Нет подтверждённых изображений для {character}"
+            f"Не удалось найти фотографии персонажа: {character}"
         )
 
-    # Стараемся не показывать один кадр два раза подряд.
-    last_url = LAST_IMAGE.get(character)
+    last_url = LAST_IMAGE.get(cache_key)
 
     available = [
         item for item in cached
@@ -712,13 +483,13 @@ def find_image(character):
 
     selected = random.choice(available)
 
-    LAST_IMAGE[character] = selected["url"]
+    LAST_IMAGE[cache_key] = selected["url"]
 
     return selected["image"].copy()
 
 
 # ============================================================
-# TEXT ON IMAGE
+# ТЕКСТ НА ФОТОГРАФИИ
 # ============================================================
 
 def get_font(size):
@@ -730,7 +501,9 @@ def get_font(size):
     ]
 
     for path in paths:
+
         if os.path.exists(path):
+
             try:
                 return ImageFont.truetype(path, size)
             except Exception:
@@ -747,19 +520,13 @@ def add_text(image, message, number, character):
         method=Image.Resampling.LANCZOS,
     ).convert("RGB")
 
-    overlay = Image.new(
-        "RGBA",
-        (1080, 235),
-        (0, 0, 0, 210),
-    )
-
-    image.paste(
-        overlay,
-        (0, 485),
-        overlay,
-    )
-
     draw = ImageDraw.Draw(image)
+
+    # Затемнённая область для субтитров.
+    draw.rectangle(
+        (0, 485, 1080, 720),
+        fill=(15, 15, 15),
+    )
 
     header_font = get_font(29)
     message_font = get_font(43)
@@ -769,8 +536,6 @@ def add_text(image, message, number, character):
         f"УЧАСТНИК №{number} • {character}",
         font=header_font,
         fill=(255, 210, 80),
-        stroke_width=1,
-        stroke_fill=(0, 0, 0),
     )
 
     message = re.sub(
@@ -780,6 +545,7 @@ def add_text(image, message, number, character):
     ).strip()[:350]
 
     words = message.split()
+
     lines = []
     current = ""
 
@@ -791,9 +557,11 @@ def add_text(image, message, number, character):
             candidate,
             font=message_font,
         ) <= 990:
+
             current = candidate
 
         else:
+
             if current:
                 lines.append(current)
 
@@ -834,7 +602,7 @@ def add_text(image, message, number, character):
 
 
 # ============================================================
-# PREPARE PHOTO
+# ПОДГОТОВКА ФОТО
 # ============================================================
 
 def prepare_photo(chat_id, user_id, message):
@@ -844,7 +612,11 @@ def prepare_photo(chat_id, user_id, message):
         user_id,
     )
 
-    image = find_image(character)
+    image = find_image(
+        character,
+        chat_id,
+        user_id,
+    )
 
     photo = add_text(
         image,
@@ -857,7 +629,7 @@ def prepare_photo(chat_id, user_id, message):
 
 
 # ============================================================
-# TELEGRAM HANDLER
+# ОБРАБОТКА СООБЩЕНИЙ
 # ============================================================
 
 async def handle_message(update, context):
@@ -893,19 +665,22 @@ async def handle_message(update, context):
         )
 
         logger.info(
-            "Отправлен кадр: %s, участник %s",
+            "Отправлена фотография %s для участника №%s",
             character,
             number,
         )
 
     except Exception:
 
-        logger.exception("Ошибка обработки сообщения")
+        logger.exception(
+            "Ошибка обработки сообщения"
+        )
 
         try:
+
             await update.message.reply_text(
-                "Не удалось найти подтверждённый кадр. "
-                "Попробуй ещё раз позже."
+                "Не удалось найти фотографию персонажа. "
+                "Попробуй отправить сообщение ещё раз."
             )
 
         except Exception:
@@ -915,7 +690,7 @@ async def handle_message(update, context):
 
 
 # ============================================================
-# START
+# ЗАПУСК
 # ============================================================
 
 def main():
@@ -937,7 +712,7 @@ def main():
         f"{BASE_URL.rstrip('/')}/{WEBHOOK_PATH}"
     )
 
-    logger.info("Запуск бота")
+    logger.info("Запуск Squid Game AI Bot")
 
     application.run_webhook(
         listen="0.0.0.0",
