@@ -1,15 +1,15 @@
 
 import os
 import io
-import base64
 import random
 import asyncio
 import logging
-import textwrap
-import secrets
 
 import requests
-from PIL import Image, ImageDraw, ImageFont
+import psycopg
+
+from ddgs import DDGS
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from telegram import Update
 from telegram.ext import (
@@ -19,276 +19,448 @@ from telegram.ext import (
     filters,
 )
 
+# =========================
+# НАСТРОЙКИ
+# =========================
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram").strip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET_TOKEN", "")
+BASE_URL = os.getenv("BASE_URL") or os.getenv("RENDER_EXTERNAL_URL")
+PORT = int(os.getenv("PORT", "10000"))
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
+    format="%(asctime)s %(levelname)s %(message)s"
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
-CF_API_TOKEN = os.getenv("CF_API_TOKEN")
+logger = logging.getLogger(__name__)
 
-MODEL = "@cf/black-forest-labs/flux-1-schnell"
-
-PORT = int(os.getenv("PORT", "10000"))
-BASE_URL = os.getenv("RENDER_EXTERNAL_URL")
-WEBHOOK_PATH = os.getenv("WEBHOOK_PATH")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET_TOKEN")
+# =========================
+# ПЕРСОНАЖИ
+# =========================
 
 CHARACTERS = [
-    "a Korean male contestant wearing a green tracksuit",
-    "a Korean male contestant number 007 wearing a green tracksuit",
-    "a Korean male contestant inspired by Jung Bae",
-    "a Korean male contestant inspired by Ryu",
-    "a random Korean contestant wearing a green tracksuit",
+    ("Сон Ги-хун", "Seong Gi-hun Squid Game Lee Jung-jae"),
+    ("Чо Сан-у", "Cho Sang-woo Squid Game Park Hae-soo"),
+    ("Кан Сэ-бёк", "Kang Sae-byeok Squid Game Jung Ho-yeon"),
+    ("Абдул Али", "Ali Abdul Squid Game Anupam Tripathi"),
+    ("Док-су", "Jang Deok-su Squid Game Heo Sung-tae"),
+    ("Хан Ми-нё", "Han Mi-nyeo Squid Game Kim Joo-ryoung"),
+    ("Хван Джун-хо", "Hwang Jun-ho Squid Game Wi Ha-joon"),
+    ("Фронтмен", "Front Man Squid Game Lee Byung-hun"),
+    ("Чон-бэ", "Jung-bae Squid Game Lee Seo-hwan"),
+    ("Ён-сик", "Young-sik Squid Game Yang Dong-geun"),
+    ("Танос", "Thanos Squid Game Choi Seung-hyun"),
 ]
 
-SCENES = [
-    "sitting in a large dormitory with bunk beds",
-    "talking to another contestant in a dormitory",
-    "standing among other contestants",
-    "sitting on a bunk bed",
-    "having a serious conversation",
-    "standing in a corridor",
-    "sitting at a table with contestants",
-    "looking surprised at another contestant",
-    "speaking directly to someone outside the frame",
-]
+CHARACTER_QUERIES = dict(CHARACTERS)
+
+# =========================
+# ЗАКРЕПЛЁННЫЕ ПЕРСОНАЖИ
+# =========================
+
+FIXED_CHARACTERS = {
+    6644634205: "Чон-бэ",
+    8643312925: "Ён-сик",
+    6251991486: "Сон Ги-хун",
+    8885821040: "Док-су",
+    6277246689: "Танос",
+}
+
+# =========================
+# БАЗА ДАННЫХ
+# =========================
+
+def get_member(chat_id, user_id):
+
+    with psycopg.connect(
+        DATABASE_URL,
+        connect_timeout=15
+    ) as conn:
+
+        with conn.cursor() as cur:
+
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (chat_id,)
+            )
+
+            cur.execute(
+                """
+                SELECT participant_number, character
+                FROM public.group_members
+                WHERE chat_id = %s AND user_id = %s
+                """,
+                (chat_id, user_id)
+            )
+
+            existing = cur.fetchone()
+
+            fixed_character = FIXED_CHARACTERS.get(user_id)
+
+            if existing:
+                number, old_character = existing
+
+                if fixed_character and old_character != fixed_character:
+
+                    cur.execute(
+                        """
+                        UPDATE public.group_members
+                        SET character = %s
+                        WHERE chat_id = %s AND user_id = %s
+                        """,
+                        (fixed_character, chat_id, user_id)
+                    )
+
+                    return number, fixed_character
+
+                return number, old_character
+
+            cur.execute(
+                """
+                SELECT COALESCE(MAX(participant_number), 0) + 1
+                FROM public.group_members
+                WHERE chat_id = %s
+                """,
+                (chat_id,)
+            )
+
+            number = cur.fetchone()[0]
+
+            if fixed_character:
+                character = fixed_character
+            else:
+                character = random.choice(CHARACTERS)[0]
+
+            cur.execute(
+                """
+                INSERT INTO public.group_members
+                (chat_id, user_id, participant_number, character)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (chat_id, user_id, number, character)
+            )
+
+            return number, character
 
 
-def generate_image(message_text):
-    character = random.choice(CHARACTERS)
-    scene = random.choice(SCENES)
+# =========================
+# ПОИСК ИЗОБРАЖЕНИЙ
+# =========================
 
-    prompt = (
-        "Photorealistic cinematic still from a fictional "
-        "Korean survival game drama. "
-        f"Show {character}. "
-        f"The scene: {scene}. "
-        "The character appears to be speaking naturally, "
-        "with a realistic facial expression. "
-        "Green contestant tracksuits, huge dormitory, "
-        "cinematic lighting, detailed environment, "
-        "natural skin texture, realistic film photography, "
-        "medium shot, authentic Korean television aesthetic. "
-        "New original scene. "
-        "No text, no subtitles, no logos, no watermark."
+def find_image(character):
+
+    query = CHARACTER_QUERIES.get(character)
+
+    if not query:
+        raise RuntimeError("Персонаж не найден")
+
+    search_query = query + " Squid Game TV series photo"
+
+    results = DDGS().images(
+        search_query,
+        region="wt-wt",
+        safesearch="on",
+        max_results=15,
+        backend="auto"
     )
 
-    url = (
-        "https://api.cloudflare.com/client/v4/accounts/"
-        f"{CF_ACCOUNT_ID}/ai/run/{MODEL}"
-    )
+    results = list(results)
+    random.shuffle(results)
 
-    response = requests.post(
-        url,
-        headers={
-            "Authorization": f"Bearer {CF_API_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "prompt": prompt,
-            "steps": 4,
-        },
-        timeout=180,
-    )
+    for result in results:
 
-    response.raise_for_status()
+        image_url = result.get("image")
 
-    data = response.json()
+        if not image_url:
+            continue
 
-    if not data.get("success"):
-        raise RuntimeError("Cloudflare generation failed")
+        if not image_url.startswith(("https://", "http://")):
+            continue
 
-    image_bytes = base64.b64decode(
-        data["result"]["image"]
-    )
+        try:
+            response = requests.get(
+                image_url,
+                timeout=15,
+                headers={
+                    "User-Agent": "Mozilla/5.0"
+                },
+                stream=True
+            )
 
-    image = Image.open(
-        io.BytesIO(image_bytes)
-    ).convert("RGB")
+            response.raise_for_status()
 
-    return add_subtitles(image, message_text)
+            content_type = response.headers.get(
+                "Content-Type", ""
+            )
+
+            if not content_type.startswith("image/"):
+                continue
+
+            content = response.raw.read(
+                8 * 1024 * 1024 + 1
+            )
+
+            if len(content) > 8 * 1024 * 1024:
+                continue
+
+            image = Image.open(io.BytesIO(content))
+            image.verify()
+
+            image = Image.open(io.BytesIO(content))
+            image.load()
+
+            if image.width < 200 or image.height < 150:
+                continue
+
+            return image.convert("RGB")
+
+        except Exception as error:
+            logger.warning(
+                "Ошибка загрузки картинки: %s",
+                error
+            )
+
+    raise RuntimeError("Изображения не найдены")
 
 
-def add_subtitles(image, message_text):
-    width, height = image.size
+# =========================
+# ШРИФТ
+# =========================
 
-    # Keep the original message unchanged.
-    subtitle = message_text
+def get_font(size):
 
-    draw = ImageDraw.Draw(image)
-
-    font = ImageFont.load_default()
-
-    font_paths = [
+    paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
     ]
 
-    for path in font_paths:
+    for path in paths:
+
         if os.path.exists(path):
-            font = ImageFont.truetype(
-                path,
-                max(20, width // 30),
-            )
-            break
+            return ImageFont.truetype(path, size)
 
-    # Split long text into readable lines.
-    lines = textwrap.wrap(
-        subtitle,
-        width=32,
-        break_long_words=True,
-        break_on_hyphens=False,
-    )
+    return ImageFont.load_default()
 
-    subtitle = "\n".join(lines)
 
-    bbox = draw.multiline_textbbox(
-        (0, 0),
-        subtitle,
-        font=font,
-        spacing=8,
-        align="center",
-        stroke_width=2,
-    )
+# =========================
+# ДОБАВЛЕНИЕ ТЕКСТА
+# =========================
 
-    text_height = bbox[3] - bbox[1]
+def add_text(image, message_text):
 
-    box_height = min(
-        height,
-        max(100, text_height + 65),
-    )
+    image = ImageOps.fit(
+        image,
+        (1080, 720),
+        method=Image.Resampling.LANCZOS
+    ).convert("RGBA")
 
     overlay = Image.new(
         "RGBA",
-        (width, box_height),
-        (0, 0, 0, 205),
+        image.size,
+        (0, 0, 0, 0)
     )
 
-    image = image.convert("RGBA")
+    draw = ImageDraw.Draw(overlay)
 
-    image.paste(
-        overlay,
-        (0, height - box_height),
-        overlay,
+    text = message_text[:350]
+
+    font = get_font(42)
+
+    max_width = 980
+    lines = []
+    current_line = ""
+
+    for word in text.split():
+
+        test_line = (current_line + " " + word).strip()
+
+        width = draw.textbbox(
+            (0, 0),
+            test_line,
+            font=font
+        )[2]
+
+        if width <= max_width:
+            current_line = test_line
+        else:
+            if current_line:
+                lines.append(current_line)
+
+            current_line = word
+
+    if current_line:
+        lines.append(current_line)
+
+    lines = lines[:6]
+
+    line_height = 55
+    box_height = len(lines) * line_height + 55
+    top = 720 - box_height
+
+    draw.rectangle(
+        (0, top, 1080, 720),
+        fill=(0, 0, 0, 195)
     )
 
-    draw = ImageDraw.Draw(image)
+    y = top + 25
 
-    draw.multiline_text(
-        (width // 2, height - box_height // 2),
-        subtitle,
-        font=font,
-        fill="white",
-        anchor="mm",
-        align="center",
-        spacing=8,
-        stroke_width=2,
-        stroke_fill="black",
-    )
+    for line in lines:
+
+        draw.text(
+            (45, y),
+            line,
+            font=font,
+            fill=(255, 255, 255, 255),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0, 255)
+        )
+
+        y += line_height
+
+    result = Image.alpha_composite(
+        image,
+        overlay
+    ).convert("RGB")
 
     output = io.BytesIO()
 
-    image.convert("RGB").save(
+    result.save(
         output,
         format="JPEG",
-        quality=94,
+        quality=88
     )
 
     output.seek(0)
-    output.name = "squid_scene.jpg"
 
     return output
 
 
-async def handle_message(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+# =========================
+# ПОДГОТОВКА ФОТО
+# =========================
+
+def prepare_photo(chat_id, user_id, message_text):
+
+    number, character = get_member(
+        chat_id,
+        user_id
+    )
+
+    image = find_image(character)
+
+    photo = add_text(
+        image,
+        message_text
+    )
+
+    return photo, number, character
+
+
+# =========================
+# ОБРАБОТКА СООБЩЕНИЙ
+# =========================
+
+async def handle_message(update, context):
+
     message = update.effective_message
+    user = update.effective_user
 
-    if not message or not message.text:
+    if not message or not user:
         return
 
-    if message.from_user and message.from_user.is_bot:
+    if user.is_bot:
         return
 
-    if message.text.startswith("/"):
+    if not message.text:
         return
 
-    lock = context.application.bot_data["generation_lock"]
+    message_text = message.text.strip()
 
-    async with lock:
-        try:
-            photo = await asyncio.to_thread(
-                generate_image,
-                message.text,
-            )
+    if not message_text:
+        return
 
-            await message.reply_photo(
-                photo=photo,
-            )
+    chat_id = update.effective_chat.id
+    user_id = user.id
 
-        except Exception:
-            logging.exception(
-                "Could not generate image"
-            )
+    try:
 
-
-async def post_init(application):
-    application.bot_data["generation_lock"] = asyncio.Lock()
-
-
-def main():
-    required = [
-        BOT_TOKEN,
-        CF_ACCOUNT_ID,
-        CF_API_TOKEN,
-        BASE_URL,
-        WEBHOOK_PATH,
-        WEBHOOK_SECRET,
-    ]
-
-    if not all(required):
-        raise RuntimeError(
-            "Missing required environment variables"
+        photo, number, character = await asyncio.to_thread(
+            prepare_photo,
+            chat_id,
+            user_id,
+            message_text
         )
 
-    if len(WEBHOOK_SECRET) < 32:
-        raise RuntimeError("Webhook secret is too short")
+        await message.reply_photo(
+            photo=photo
+        )
 
-    if not WEBHOOK_PATH.replace("-", "").replace("_", "").isalnum():
-        raise RuntimeError("Invalid webhook path")
+        logger.info(
+            "Участник №%s | %s | ID %s",
+            number,
+            character,
+            user_id
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Ошибка обработки сообщения"
+        )
+
+        await message.reply_text(
+            "Не получилось найти изображение 😕 Попробуй позже."
+        )
+
+
+# =========================
+# ЗАПУСК БОТА
+# =========================
+
+def main():
+
+    if not BASE_URL:
+        raise RuntimeError(
+            "Не найдена переменная RENDER_EXTERNAL_URL"
+        )
 
     application = (
         Application.builder()
         .token(BOT_TOKEN)
-        .post_init(post_init)
         .build()
     )
 
     application.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            handle_message,
+            handle_message
         )
     )
+
+    webhook_url = (
+        BASE_URL.rstrip("/")
+        + "/"
+        + WEBHOOK_PATH
+    )
+
+    logger.info("Бот запускается")
 
     application.run_webhook(
         listen="0.0.0.0",
         port=PORT,
         url_path=WEBHOOK_PATH,
-        webhook_url=(
-            f"{BASE_URL.rstrip('/')}/{WEBHOOK_PATH}"
-        ),
-        secret_token=WEBHOOK_SECRET,
-        allowed_updates=Update.ALL_TYPES,
+        webhook_url=webhook_url,
+        secret_token=WEBHOOK_SECRET or None,
+        allowed_updates=["message"],
+        drop_pending_updates=True
     )
 
 
 if __name__ == "__main__":
-    import asyncio
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
