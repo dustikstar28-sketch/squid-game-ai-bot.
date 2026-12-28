@@ -7,6 +7,8 @@ import base64
 import asyncio
 import logging
 import random
+import time
+import threading
 
 import requests
 import psycopg
@@ -39,8 +41,19 @@ WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN")
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BASE_URL")
 
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
-MAX_VISION_CHECKS = 15
 MIN_CONFIDENCE = 0.75
+
+# Не больше двух проверок при первоначальном поиске.
+MAX_VISION_CHECKS = 2
+
+# Пауза между запросами Vision.
+VISION_INTERVAL = 25
+
+# Сколько подтверждённых кадров хранить на персонажа.
+MAX_CACHED_IMAGES = 8
+
+# Попытка найти новый кадр каждые 4 сообщения.
+REFRESH_EVERY = 4
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
@@ -181,6 +194,23 @@ FIXED_CHARACTERS = {
 
 
 # ============================================================
+# CACHE
+# ============================================================
+
+# Кэш существует, пока работает процесс Render.
+IMAGE_CACHE = {}
+IMAGE_CACHE_LOCK = threading.Lock()
+
+# Защита от одновременных запросов Vision.
+VISION_LOCK = threading.Lock()
+LAST_VISION_CALL = 0.0
+
+# Последний показанный кадр и счётчик сообщений.
+LAST_IMAGE = {}
+MESSAGE_COUNTER = {}
+
+
+# ============================================================
 # DATABASE
 # ============================================================
 
@@ -252,7 +282,7 @@ def get_member(chat_id, user_id):
 
 
 # ============================================================
-# IMAGE DOWNLOAD
+# DOWNLOAD IMAGE
 # ============================================================
 
 def download_image(url):
@@ -322,7 +352,7 @@ def download_image(url):
             return image
 
     except Exception as error:
-        logger.debug("Ошибка загрузки: %s", error)
+        logger.debug("Ошибка загрузки изображения: %s", error)
         return None
 
 
@@ -332,23 +362,19 @@ def download_image(url):
 
 def verify_character(image, character):
 
-    """
-    Проверяет, изображён ли на фотографии
-    нужный персонаж из Squid Game.
-    """
+    global LAST_VISION_CALL
 
     info = CHARACTERS[character]
 
-    # Уменьшаем изображение для передачи в API.
     image = image.copy()
-    image.thumbnail((1024, 1024))
+    image.thumbnail((768, 768))
 
     buffer = io.BytesIO()
 
     image.save(
         buffer,
         format="JPEG",
-        quality=85,
+        quality=70,
     )
 
     encoded = base64.b64encode(
@@ -356,134 +382,192 @@ def verify_character(image, character):
     ).decode("utf-8")
 
     prompt = f"""
-You are checking a screenshot from the Korean TV series Squid Game.
+Check whether the visible person in this image is the
+Squid Game character: {character}.
 
-Target fictional character: {character}.
-Alternative names and actor reference: {info['aliases']}.
+Actor and aliases: {info['aliases']}.
 
-Look at the actual image, not just the filename.
+Inspect the actual visual content.
+Do not accept a different character from the same show.
+Do not guess from the filename.
+If uncertain, reject.
 
-Determine whether the image visibly depicts the requested
-fictional Squid Game character.
-
-Do not guess based only on the fact that it is from Squid Game.
-A different character from the same show is NOT a match.
-A poster or collage is NOT a match unless the requested
-character is clearly visible.
-
-Return only JSON:
-{{
-  "match": true,
-  "confidence": 0.90,
-  "reason": "short explanation"
-}}
-
-If uncertain, return match false.
+Return JSON only:
+{{"match": true, "confidence": 0.95}}
 """
 
-    try:
-        response = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": GROQ_MODEL,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
+    with VISION_LOCK:
+
+        for attempt in range(3):
+
+            # Не превышаем частоту собственных запросов.
+            elapsed = time.monotonic() - LAST_VISION_CALL
+
+            if elapsed < VISION_INTERVAL:
+                wait_time = VISION_INTERVAL - elapsed
+
+                logger.info(
+                    "Пауза перед Vision: %.1f сек.",
+                    wait_time,
+                )
+
+                time.sleep(wait_time)
+
+            LAST_VISION_CALL = time.monotonic()
+
+            try:
+                response = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": GROQ_MODEL,
+                        "messages": [
                             {
-                                "type": "text",
-                                "text": prompt,
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": (
-                                        "data:image/jpeg;base64,"
-                                        + encoded
-                                    )
-                                },
-                            },
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": prompt,
+                                    },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": (
+                                                "data:image/jpeg;base64,"
+                                                + encoded
+                                            )
+                                        },
+                                    },
+                                ],
+                            }
                         ],
-                    }
-                ],
-                "temperature": 0,
-                "max_completion_tokens": 250,
-                "response_format": {
-                    "type": "json_object"
-                },
-            },
-            timeout=45,
-        )
+                        "temperature": 0,
+                        "max_completion_tokens": 120,
+                        "response_format": {
+                            "type": "json_object"
+                        },
+                    },
+                    timeout=60,
+                )
 
-        if response.status_code != 200:
-            logger.warning(
-                "Groq Vision HTTP %s: %s",
-                response.status_code,
-                response.text[:500],
-            )
-            return False
+                if response.status_code == 429:
 
-        result = response.json()
+                    if attempt == 2:
+                        logger.warning(
+                            "Groq rate limit: все повторы исчерпаны"
+                        )
+                        return None
 
-        content = (
-            result["choices"][0]["message"]["content"]
-        )
+                    wait_time = 30
 
-        parsed = json.loads(content)
+                    match = re.search(
+                        r"try again in ([0-9.]+)s",
+                        response.text,
+                        re.IGNORECASE,
+                    )
 
-        match = parsed.get("match") is True
+                    if match:
+                        wait_time = float(match.group(1)) + 2
 
-        confidence = float(
-            parsed.get("confidence", 0)
-        )
+                    logger.warning(
+                        "Groq HTTP 429. Ждём %.1f секунд",
+                        wait_time,
+                    )
 
-        reason = parsed.get("reason", "")
+                    time.sleep(wait_time)
+                    continue
+
+                if response.status_code != 200:
+                    logger.warning(
+                        "Groq HTTP %s: %s",
+                        response.status_code,
+                        response.text[:300],
+                    )
+                    return None
+
+                data = response.json()
+
+                content = data["choices"][0]["message"]["content"]
+                result = json.loads(content)
+
+                confidence = float(
+                    result.get("confidence", 0)
+                )
+
+                accepted = (
+                    result.get("match") is True
+                    and confidence >= MIN_CONFIDENCE
+                )
+
+                logger.info(
+                    "Vision %s: match=%s confidence=%.2f",
+                    character,
+                    accepted,
+                    confidence,
+                )
+
+                return accepted
+
+            except Exception:
+                logger.exception("Ошибка распознавания")
+                return None
+
+    return None
+
+
+# ============================================================
+# SAVE VERIFIED IMAGE
+# ============================================================
+
+def save_verified_image(character, image, url):
+
+    with IMAGE_CACHE_LOCK:
+
+        images = IMAGE_CACHE.setdefault(character, [])
+
+        if any(item["url"] == url for item in images):
+            return
+
+        if len(images) >= MAX_CACHED_IMAGES:
+            return
+
+        images.append({
+            "url": url,
+            "image": image.copy(),
+        })
 
         logger.info(
-            "Vision: %s | match=%s | confidence=%.2f | %s",
+            "Кэш %s: %s подтверждённых кадров",
             character,
-            match,
-            confidence,
-            reason,
+            len(images),
         )
-
-        return match and confidence >= MIN_CONFIDENCE
-
-    except Exception:
-        logger.exception("Ошибка Groq Vision")
-        return False
 
 
 # ============================================================
-# SEARCH
+# SEARCH FOR NEW IMAGE
 # ============================================================
 
-def find_image(character):
+def search_new_image(character, max_checks):
 
-    info = CHARACTERS.get(character)
-
-    if not info:
-        raise RuntimeError(
-            f"Неизвестный персонаж: {character}"
-        )
+    info = CHARACTERS[character]
 
     checked_urls = set()
-    vision_checks = 0
+    checks = 0
 
     for query in info["queries"]:
 
         for backend in ("bing", "duckduckgo"):
 
-            if vision_checks >= MAX_VISION_CHECKS:
-                break
+            if checks >= max_checks:
+                return False
 
             logger.info(
-                "Поиск: %s | %s",
+                "Поиск %s через %s: %s",
                 character,
+                backend,
                 query,
             )
 
@@ -498,8 +582,8 @@ def find_image(character):
 
                 for result in results:
 
-                    if vision_checks >= MAX_VISION_CHECKS:
-                        break
+                    if checks >= max_checks:
+                        return False
 
                     url = result.get("image")
 
@@ -508,31 +592,57 @@ def find_image(character):
 
                     checked_urls.add(url)
 
+                    with IMAGE_CACHE_LOCK:
+                        already_saved = any(
+                            item["url"] == url
+                            for item in IMAGE_CACHE.get(character, [])
+                        )
+
+                    if already_saved:
+                        continue
+
                     image = download_image(url)
 
                     if image is None:
                         continue
 
-                    vision_checks += 1
+                    checks += 1
 
                     logger.info(
-                        "Проверка изображения %s/%s для %s",
-                        vision_checks,
-                        MAX_VISION_CHECKS,
+                        "Проверка %s/%s для %s",
+                        checks,
+                        max_checks,
                         character,
                     )
 
-                    if verify_character(image, character):
+                    result_ok = verify_character(
+                        image,
+                        character,
+                    )
+
+                    # None означает ошибку API, а не неправильный кадр.
+                    if result_ok is None:
+                        logger.warning(
+                            "Проверка прервана из-за ошибки Vision"
+                        )
+                        return False
+
+                    if result_ok:
+                        save_verified_image(
+                            character,
+                            image,
+                            url,
+                        )
 
                         logger.info(
-                            "Подтверждён кадр персонажа: %s",
+                            "Подтверждён кадр: %s",
                             character,
                         )
 
-                        return image
+                        return True
 
                     logger.info(
-                        "Кадр не прошёл проверку: %s",
+                        "Кадр не подходит: %s",
                         character,
                     )
 
@@ -541,15 +651,70 @@ def find_image(character):
                     "Ошибка поискового backend: %s",
                     backend,
                 )
-                continue
 
-        if vision_checks >= MAX_VISION_CHECKS:
-            break
+    return False
 
-    raise RuntimeError(
-        f"Не найден подтверждённый кадр: {character}. "
-        f"Проверено изображений: {vision_checks}"
+
+# ============================================================
+# GET IMAGE
+# ============================================================
+
+def find_image(character):
+
+    with IMAGE_CACHE_LOCK:
+        cached = IMAGE_CACHE.get(character, [])
+
+    count_key = character
+
+    MESSAGE_COUNTER[count_key] = (
+        MESSAGE_COUNTER.get(count_key, 0) + 1
     )
+
+    message_count = MESSAGE_COUNTER[count_key]
+
+    # Если кадров ещё нет, пытаемся найти первые два.
+    if not cached:
+
+        search_new_image(
+            character,
+            MAX_VISION_CHECKS,
+        )
+
+    else:
+        # Иногда пополняем кэш одним новым кадром.
+        if (
+            len(cached) < MAX_CACHED_IMAGES
+            and message_count % REFRESH_EVERY == 0
+        ):
+            search_new_image(
+                character,
+                1,
+            )
+
+    with IMAGE_CACHE_LOCK:
+        cached = IMAGE_CACHE.get(character, [])
+
+    if not cached:
+        raise RuntimeError(
+            f"Нет подтверждённых изображений для {character}"
+        )
+
+    # Стараемся не показывать один кадр два раза подряд.
+    last_url = LAST_IMAGE.get(character)
+
+    available = [
+        item for item in cached
+        if item["url"] != last_url
+    ]
+
+    if not available:
+        available = cached
+
+    selected = random.choice(available)
+
+    LAST_IMAGE[character] = selected["url"]
+
+    return selected["image"].copy()
 
 
 # ============================================================
@@ -626,7 +791,6 @@ def add_text(image, message, number, character):
             candidate,
             font=message_font,
         ) <= 990:
-
             current = candidate
 
         else:
@@ -740,12 +904,14 @@ async def handle_message(update, context):
 
         try:
             await update.message.reply_text(
-                "Не нашёл подтверждённый кадр этого персонажа. "
+                "Не удалось найти подтверждённый кадр. "
                 "Попробуй ещё раз позже."
             )
 
         except Exception:
-            logger.exception("Не удалось отправить ошибку")
+            logger.exception(
+                "Не удалось отправить сообщение об ошибке"
+            )
 
 
 # ============================================================
