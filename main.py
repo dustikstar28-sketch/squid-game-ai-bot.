@@ -1,12 +1,12 @@
 
 import os
-import re
 import io
-import html
+import re
+import json
+import base64
 import asyncio
 import logging
 import random
-import textwrap
 
 import requests
 import psycopg
@@ -24,23 +24,32 @@ from telegram.ext import (
 
 
 # ============================================================
-# НАСТРОЙКИ
+# CONFIG
 # ============================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+GROQ_MODEL = "qwen/qwen3.8-27b"
 
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram").strip("/")
 WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN")
-
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BASE_URL")
+
+MAX_IMAGE_SIZE = 8 * 1024 * 1024
+MAX_VISION_CHECKS = 15
+MIN_CONFIDENCE = 0.75
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
 
 if not DATABASE_URL:
     raise RuntimeError("Не задан DATABASE_URL")
+
+if not GROQ_API_KEY:
+    raise RuntimeError("Не задан GROQ_API_KEY")
 
 if not BASE_URL:
     raise RuntimeError("Не задан RENDER_EXTERNAL_URL или BASE_URL")
@@ -55,89 +64,112 @@ logger = logging.getLogger("squid-game-bot")
 
 
 # ============================================================
-# ПЕРСОНАЖИ И ПОИСКОВЫЕ ЗАПРОСЫ
+# CHARACTERS
 # ============================================================
 
 CHARACTERS = {
-    "Чон-бэ": [
-        '"Jung-bae" "Squid Game" still',
-        '"Lee Seo-hwan" "Squid Game" scene',
-        '"Jung Bae" Squid Game screenshot',
-        'Squid Game season 2 Jung-bae character',
-    ],
+    "Чон-бэ": {
+        "aliases": "Jung-bae, Jung Bae, Lee Seo-hwan",
+        "queries": [
+            '"Jung-bae" "Squid Game" still',
+            '"Lee Seo-hwan" "Squid Game" scene',
+            '"Jung Bae" Squid Game screenshot',
+        ],
+    },
 
-    "Ён-сик": [
-        '"Yong-sik" "Squid Game" still',
-        '"Yang Dong-geun" "Squid Game" scene',
-        '"Yong Sik" Squid Game screenshot',
-        'Squid Game season 2 Yong-sik character',
-    ],
+    "Ён-сик": {
+        "aliases": "Yong-sik, Yong Sik, Yang Dong-geun, Player 007",
+        "queries": [
+            '"Yong-sik" "Squid Game" still',
+            '"Yang Dong-geun" "Squid Game" scene',
+            '"Player 007" "Squid Game" screenshot',
+        ],
+    },
 
-    "Сон Ги-хун": [
-        '"Seong Gi-hun" "Squid Game" still',
-        '"Lee Jung-jae" "Squid Game" scene',
-        '"Player 456" Squid Game screenshot',
-        'Squid Game Gi-hun character closeup',
-    ],
+    "Сон Ги-хун": {
+        "aliases": "Seong Gi-hun, Gi-hun, Lee Jung-jae, Player 456",
+        "queries": [
+            '"Seong Gi-hun" "Squid Game" still',
+            '"Lee Jung-jae" "Squid Game" scene',
+            '"Player 456" Squid Game screenshot',
+        ],
+    },
 
-    "Док-су": [
-        '"Jang Deok-su" "Squid Game" still',
-        '"Heo Sung-tae" "Squid Game" scene',
-        '"Deok-su" Squid Game screenshot',
-        'Squid Game season 1 gangster Deok-su',
-    ],
+    "Док-су": {
+        "aliases": "Jang Deok-su, Deok-su, Heo Sung-tae",
+        "queries": [
+            '"Jang Deok-su" "Squid Game" still',
+            '"Heo Sung-tae" "Squid Game" scene',
+            '"Deok-su" Squid Game screenshot',
+        ],
+    },
 
-    "Танос": [
-        '"Thanos" "Squid Game" still',
-        '"Choi Seung-hyun" "Squid Game" scene',
-        '"Player 230" Squid Game screenshot',
-        'Squid Game season 2 Thanos character',
-    ],
+    "Танос": {
+        "aliases": "Thanos, Player 230, Choi Seung-hyun, T.O.P.",
+        "queries": [
+            '"Thanos" "Squid Game" still',
+            '"Choi Seung-hyun" "Squid Game" scene',
+            '"Player 230" Squid Game screenshot',
+        ],
+    },
 
-    "Чо Сан-у": [
-        '"Cho Sang-woo" "Squid Game" still',
-        '"Park Hae-soo" "Squid Game" scene',
-        '"Player 218" Squid Game screenshot',
-    ],
+    "Чо Сан-у": {
+        "aliases": "Cho Sang-woo, Park Hae-soo, Player 218",
+        "queries": [
+            '"Cho Sang-woo" "Squid Game" still',
+            '"Park Hae-soo" "Squid Game" scene',
+            '"Player 218" Squid Game screenshot',
+        ],
+    },
 
-    "Кан Сэ-бёк": [
-        '"Kang Sae-byeok" "Squid Game" still',
-        '"Jung Ho-yeon" "Squid Game" scene',
-        '"Player 067" Squid Game screenshot',
-    ],
+    "Кан Сэ-бёк": {
+        "aliases": "Kang Sae-byeok, Jung Ho-yeon, Player 067",
+        "queries": [
+            '"Kang Sae-byeok" "Squid Game" still',
+            '"Jung Ho-yeon" "Squid Game" scene',
+            '"Player 067" Squid Game screenshot',
+        ],
+    },
 
-    "Али": [
-        '"Ali Abdul" "Squid Game" still',
-        '"Anupam Tripathi" "Squid Game" scene',
-        '"Player 199" Squid Game screenshot',
-    ],
+    "Али": {
+        "aliases": "Ali Abdul, Anupam Tripathi, Player 199",
+        "queries": [
+            '"Ali Abdul" "Squid Game" still',
+            '"Anupam Tripathi" "Squid Game" scene',
+            '"Player 199" Squid Game screenshot',
+        ],
+    },
 
-    "Хан Ми-нё": [
-        '"Han Mi-nyeo" "Squid Game" still',
-        '"Kim Joo-ryoung" "Squid Game" scene',
-        '"Player 212" Squid Game screenshot',
-    ],
+    "Хан Ми-нё": {
+        "aliases": "Han Mi-nyeo, Kim Joo-ryoung, Player 212",
+        "queries": [
+            '"Han Mi-nyeo" "Squid Game" still',
+            '"Kim Joo-ryoung" "Squid Game" scene',
+            '"Player 212" Squid Game screenshot',
+        ],
+    },
 
-    "Хван Джун-хо": [
-        '"Hwang Jun-ho" "Squid Game" still',
-        '"Wi Ha-joon" "Squid Game" scene',
-        'Squid Game detective Jun-ho screenshot',
-    ],
+    "Хван Джун-хо": {
+        "aliases": "Hwang Jun-ho, Wi Ha-joon",
+        "queries": [
+            '"Hwang Jun-ho" "Squid Game" still',
+            '"Wi Ha-joon" "Squid Game" scene',
+            'Squid Game detective Jun-ho screenshot',
+        ],
+    },
 
-    "Фронтмен": [
-        '"Front Man" "Squid Game" still',
-        '"Lee Byung-hun" "Squid Game" scene',
-        'Squid Game Front Man black mask screenshot',
-    ],
+    "Фронтмен": {
+        "aliases": "Front Man, Lee Byung-hun, masked leader",
+        "queries": [
+            '"Front Man" "Squid Game" still',
+            '"Lee Byung-hun" "Squid Game" scene',
+            'Squid Game Front Man black mask screenshot',
+        ],
+    },
 }
-
 
 CHARACTER_NAMES = list(CHARACTERS.keys())
 
-
-# ============================================================
-# ЗАКРЕПЛЁННЫЕ ПЕРСОНАЖИ
-# ============================================================
 
 FIXED_CHARACTERS = {
     6644634205: "Чон-бэ",
@@ -149,22 +181,16 @@ FIXED_CHARACTERS = {
 
 
 # ============================================================
-# БАЗА ДАННЫХ
+# DATABASE
 # ============================================================
 
-def get_member(chat_id: int, user_id: int):
-    """
-    Возвращает постоянный номер и персонажа участника.
-    Новые назначения записываются в Supabase.
-    """
+def get_member(chat_id, user_id):
 
     fixed_character = FIXED_CHARACTERS.get(user_id)
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
 
-            # Не допускаем одновременного назначения
-            # одинакового номера нескольким участникам группы.
             cur.execute(
                 "SELECT pg_advisory_xact_lock(%s)",
                 (chat_id,),
@@ -209,10 +235,8 @@ def get_member(chat_id: int, user_id: int):
 
             number = cur.fetchone()[0]
 
-            character = (
-                fixed_character
-                if fixed_character
-                else random.choice(CHARACTER_NAMES)
+            character = fixed_character or random.choice(
+                CHARACTER_NAMES
             )
 
             cur.execute(
@@ -228,49 +252,238 @@ def get_member(chat_id: int, user_id: int):
 
 
 # ============================================================
-# ПОИСК ИЗОБРАЖЕНИЙ
+# IMAGE DOWNLOAD
 # ============================================================
 
-def find_image(character: str):
-    """
-    Ищет изображения через несколько поисковых запросов
-    и два поисковых backend.
+def download_image(url):
 
-    Проверяет:
-    - наличие прямой ссылки;
-    - доступность изображения;
-    - тип содержимого;
-    - размер файла;
-    - возможность открыть изображение;
-    - минимальное разрешение.
-    """
-
-    queries = CHARACTERS.get(
-        character,
-        [
-            f'"{character}" "Squid Game" still',
-            f'Squid Game {character} character scene',
-        ],
-    )
+    if not url or not url.startswith("https://"):
+        return None
 
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+        )
     }
 
-    checked_urls = set()
+    try:
+        with requests.get(
+            url,
+            headers=headers,
+            timeout=(5, 15),
+            stream=True,
+            allow_redirects=True,
+        ) as response:
 
-    for query in queries:
+            if response.status_code != 200:
+                return None
+
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).lower()
+
+            if not content_type.startswith("image/"):
+                return None
+
+            content_length = response.headers.get("Content-Length")
+
+            if content_length:
+                try:
+                    if int(content_length) > MAX_IMAGE_SIZE:
+                        return None
+                except ValueError:
+                    pass
+
+            data = bytearray()
+
+            for chunk in response.iter_content(65536):
+                if not chunk:
+                    continue
+
+                data.extend(chunk)
+
+                if len(data) > MAX_IMAGE_SIZE:
+                    return None
+
+            if not data:
+                return None
+
+            image = Image.open(io.BytesIO(data))
+            image.verify()
+
+            image = Image.open(
+                io.BytesIO(data)
+            ).convert("RGB")
+
+            if image.width < 300 or image.height < 200:
+                return None
+
+            return image
+
+    except Exception as error:
+        logger.debug("Ошибка загрузки: %s", error)
+        return None
+
+
+# ============================================================
+# GROQ VISION
+# ============================================================
+
+def verify_character(image, character):
+
+    """
+    Проверяет, изображён ли на фотографии
+    нужный персонаж из Squid Game.
+    """
+
+    info = CHARACTERS[character]
+
+    # Уменьшаем изображение для передачи в API.
+    image = image.copy()
+    image.thumbnail((1024, 1024))
+
+    buffer = io.BytesIO()
+
+    image.save(
+        buffer,
+        format="JPEG",
+        quality=85,
+    )
+
+    encoded = base64.b64encode(
+        buffer.getvalue()
+    ).decode("utf-8")
+
+    prompt = f"""
+You are checking a screenshot from the Korean TV series Squid Game.
+
+Target fictional character: {character}.
+Alternative names and actor reference: {info['aliases']}.
+
+Look at the actual image, not just the filename.
+
+Determine whether the image visibly depicts the requested
+fictional Squid Game character.
+
+Do not guess based only on the fact that it is from Squid Game.
+A different character from the same show is NOT a match.
+A poster or collage is NOT a match unless the requested
+character is clearly visible.
+
+Return only JSON:
+{{
+  "match": true,
+  "confidence": 0.90,
+  "reason": "short explanation"
+}}
+
+If uncertain, return match false.
+"""
+
+    try:
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": GROQ_MODEL,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": prompt,
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": (
+                                        "data:image/jpeg;base64,"
+                                        + encoded
+                                    )
+                                },
+                            },
+                        ],
+                    }
+                ],
+                "temperature": 0,
+                "max_completion_tokens": 250,
+                "response_format": {
+                    "type": "json_object"
+                },
+            },
+            timeout=45,
+        )
+
+        if response.status_code != 200:
+            logger.warning(
+                "Groq Vision HTTP %s: %s",
+                response.status_code,
+                response.text[:500],
+            )
+            return False
+
+        result = response.json()
+
+        content = (
+            result["choices"][0]["message"]["content"]
+        )
+
+        parsed = json.loads(content)
+
+        match = parsed.get("match") is True
+
+        confidence = float(
+            parsed.get("confidence", 0)
+        )
+
+        reason = parsed.get("reason", "")
+
+        logger.info(
+            "Vision: %s | match=%s | confidence=%.2f | %s",
+            character,
+            match,
+            confidence,
+            reason,
+        )
+
+        return match and confidence >= MIN_CONFIDENCE
+
+    except Exception:
+        logger.exception("Ошибка Groq Vision")
+        return False
+
+
+# ============================================================
+# SEARCH
+# ============================================================
+
+def find_image(character):
+
+    info = CHARACTERS.get(character)
+
+    if not info:
+        raise RuntimeError(
+            f"Неизвестный персонаж: {character}"
+        )
+
+    checked_urls = set()
+    vision_checks = 0
+
+    for query in info["queries"]:
 
         for backend in ("bing", "duckduckgo"):
 
+            if vision_checks >= MAX_VISION_CHECKS:
+                break
+
             logger.info(
-                "Поиск персонажа %s через %s: %s",
+                "Поиск: %s | %s",
                 character,
-                backend,
                 query,
             )
 
@@ -279,131 +492,79 @@ def find_image(character: str):
                     query=query,
                     region="wt-wt",
                     safesearch="on",
-                    max_results=35,
+                    max_results=25,
                     backend=backend,
                 )
 
                 for result in results:
 
-                    image_url = (
-                        result.get("image")
-                        or result.get("content")
+                    if vision_checks >= MAX_VISION_CHECKS:
+                        break
+
+                    url = result.get("image")
+
+                    if not url or url in checked_urls:
+                        continue
+
+                    checked_urls.add(url)
+
+                    image = download_image(url)
+
+                    if image is None:
+                        continue
+
+                    vision_checks += 1
+
+                    logger.info(
+                        "Проверка изображения %s/%s для %s",
+                        vision_checks,
+                        MAX_VISION_CHECKS,
+                        character,
                     )
 
-                    if not image_url:
-                        continue
-
-                    if image_url in checked_urls:
-                        continue
-
-                    checked_urls.add(image_url)
-
-                    if not image_url.startswith("https://"):
-                        continue
-
-                    try:
-                        response = requests.get(
-                            image_url,
-                            headers=headers,
-                            timeout=(5, 15),
-                            stream=True,
-                            allow_redirects=True,
-                        )
-
-                        if response.status_code != 200:
-                            response.close()
-                            continue
-
-                        content_type = response.headers.get(
-                            "Content-Type", ""
-                        ).lower()
-
-                        if not content_type.startswith("image/"):
-                            response.close()
-                            continue
-
-                        content_length = response.headers.get(
-                            "Content-Length"
-                        )
-
-                        if content_length:
-                            try:
-                                if int(content_length) > 8 * 1024 * 1024:
-                                    response.close()
-                                    continue
-                            except ValueError:
-                                pass
-
-                        data = response.content
-                        response.close()
-
-                        if not data or len(data) > 8 * 1024 * 1024:
-                            continue
-
-                        # Проверяем, что файл действительно изображение.
-                        try:
-                            test_image = Image.open(io.BytesIO(data))
-                            test_image.verify()
-
-                            image = Image.open(
-                                io.BytesIO(data)
-                            ).convert("RGB")
-
-                        except Exception:
-                            continue
-
-                        width, height = image.size
-
-                        if width < 300 or height < 200:
-                            continue
+                    if verify_character(image, character):
 
                         logger.info(
-                            "Изображение найдено для %s: %s",
+                            "Подтверждён кадр персонажа: %s",
                             character,
-                            image_url,
                         )
 
                         return image
 
-                    except requests.RequestException as error:
-                        logger.warning(
-                            "Ошибка загрузки изображения: %s",
-                            error,
-                        )
-                        continue
+                    logger.info(
+                        "Кадр не прошёл проверку: %s",
+                        character,
+                    )
 
-                    except Exception as error:
-                        logger.warning(
-                            "Неподходящее изображение: %s",
-                            error,
-                        )
-                        continue
-
-            except Exception as error:
-                logger.warning(
-                    "Ошибка поиска через %s: %s",
+            except Exception:
+                logger.exception(
+                    "Ошибка поискового backend: %s",
                     backend,
-                    error,
                 )
                 continue
 
+        if vision_checks >= MAX_VISION_CHECKS:
+            break
+
     raise RuntimeError(
-        f"Не удалось найти и скачать изображение: {character}"
+        f"Не найден подтверждённый кадр: {character}. "
+        f"Проверено изображений: {vision_checks}"
     )
 
 
 # ============================================================
-# ОФОРМЛЕНИЕ ИЗОБРАЖЕНИЯ
+# TEXT ON IMAGE
 # ============================================================
 
-def get_font(size: int):
-    font_paths = [
+def get_font(size):
+
+    paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
 
-    for path in font_paths:
+    for path in paths:
         if os.path.exists(path):
             try:
                 return ImageFont.truetype(path, size)
@@ -413,15 +574,7 @@ def get_font(size: int):
     return ImageFont.load_default()
 
 
-def add_text(
-    image: Image.Image,
-    message: str,
-    participant_number: int,
-    character: str,
-):
-    """
-    Создаёт изображение 1080x720 с подписью.
-    """
+def add_text(image, message, number, character):
 
     image = ImageOps.fit(
         image,
@@ -429,70 +582,68 @@ def add_text(
         method=Image.Resampling.LANCZOS,
     ).convert("RGB")
 
-    draw = ImageDraw.Draw(image)
-
-    # Затемнение нижней части изображения.
-    overlay_height = 235
-
     overlay = Image.new(
         "RGBA",
-        (1080, overlay_height),
-        (0, 0, 0, 205),
+        (1080, 235),
+        (0, 0, 0, 210),
     )
 
     image.paste(
         overlay,
-        (0, 720 - overlay_height),
+        (0, 485),
         overlay,
     )
 
     draw = ImageDraw.Draw(image)
 
-    small_font = get_font(29)
+    header_font = get_font(29)
     message_font = get_font(43)
-
-    header = f"УЧАСТНИК №{participant_number} • {character}"
 
     draw.text(
         (40, 505),
-        header,
-        font=small_font,
+        f"УЧАСТНИК №{number} • {character}",
+        font=header_font,
         fill=(255, 210, 80),
         stroke_width=1,
         stroke_fill=(0, 0, 0),
     )
 
-    # Удаляем лишние переносы и ограничиваем длину.
-    message = re.sub(r"\s+", " ", message).strip()
-    message = message[:350]
+    message = re.sub(
+        r"\s+",
+        " ",
+        message,
+    ).strip()[:350]
 
-    # Переносим текст по ширине изображения.
     words = message.split()
     lines = []
-    current_line = ""
+    current = ""
 
     for word in words:
-        candidate = (
-            f"{current_line} {word}".strip()
-        )
 
-        if draw.textlength(candidate, font=message_font) <= 990:
-            current_line = candidate
+        candidate = (current + " " + word).strip()
+
+        if draw.textlength(
+            candidate,
+            font=message_font,
+        ) <= 990:
+
+            current = candidate
+
         else:
-            if current_line:
-                lines.append(current_line)
+            if current:
+                lines.append(current)
 
-            current_line = word
+            current = word
 
-    if current_line:
-        lines.append(current_line)
+    if current:
+        lines.append(current)
 
-    # Не более трёх строк.
     lines = lines[:3]
 
     y = 555
 
     for line in lines:
+
         draw.text(
             (40, y),
             line,
@@ -519,10 +670,10 @@ def add_text(
 
 
 # ============================================================
-# ПОДГОТОВКА ФОТО
+# PREPARE PHOTO
 # ============================================================
 
-def prepare_photo(chat_id: int, user_id: int, message: str):
+def prepare_photo(chat_id, user_id, message):
 
     number, character = get_member(
         chat_id,
@@ -542,18 +693,12 @@ def prepare_photo(chat_id: int, user_id: int, message: str):
 
 
 # ============================================================
-# ОБРАБОТКА СООБЩЕНИЙ
+# TELEGRAM HANDLER
 # ============================================================
 
-async def handle_message(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def handle_message(update, context):
 
-    if not update.message:
-        return
-
-    if not update.message.text:
+    if not update.message or not update.message.text:
         return
 
     message = update.message.text.strip()
@@ -568,6 +713,7 @@ async def handle_message(
         return
 
     try:
+
         photo, number, character = await asyncio.to_thread(
             prepare_photo,
             chat.id,
@@ -583,26 +729,27 @@ async def handle_message(
         )
 
         logger.info(
-            "Сообщение обработано: user=%s, character=%s, number=%s",
-            user.id,
+            "Отправлен кадр: %s, участник %s",
             character,
             number,
         )
 
     except Exception:
+
         logger.exception("Ошибка обработки сообщения")
 
         try:
             await update.message.reply_text(
-                "Не удалось найти подходящий кадр. "
-                "Попробуй отправить сообщение ещё раз."
+                "Не нашёл подтверждённый кадр этого персонажа. "
+                "Попробуй ещё раз позже."
             )
+
         except Exception:
-            logger.exception("Не удалось отправить сообщение об ошибке")
+            logger.exception("Не удалось отправить ошибку")
 
 
 # ============================================================
-# ЗАПУСК TELEGRAM-БОТА
+# START
 # ============================================================
 
 def main():
@@ -624,8 +771,7 @@ def main():
         f"{BASE_URL.rstrip('/')}/{WEBHOOK_PATH}"
     )
 
-    logger.info("Запуск Telegram-бота")
-    logger.info("Webhook URL: %s", webhook_url)
+    logger.info("Запуск бота")
 
     application.run_webhook(
         listen="0.0.0.0",
@@ -638,7 +784,7 @@ def main():
 
 
 if __name__ == "__main__":
-    # Совместимость с Python 3.14 на Render.
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
